@@ -67,18 +67,19 @@ const IOS_CLIENT = {
   host: 'https://music.youtube.com',
 };
 // Player order: ANDROID first (gives progressive itag 18 that the player accepts),
-// ANDROID_VR as a second progressive-capable client, IOS last (audio-only) so
-// resolve never dies on one client.
-const PLAYER_CLIENTS = [ANDROID_CLIENT, ANDROID_VR_CLIENT, IOS_CLIENT];
+// IOS second (HLS / audio fallback), ANDROID_VR last.
+const PLAYER_CLIENTS = [ANDROID_CLIENT, IOS_CLIENT, ANDROID_VR_CLIENT];
 // The old songs filter param stopped returning rows. The videos filter still
 // works and surfaces official song videos first, so it feeds the ranker.
 const VIDEOS_FILTER = 'EgWKAQIQAWoKEAkQChAEEAMQBA%3D%3D';
 const MEDIA_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const MEDIA_CACHE_SAFETY_MS = 30 * 1000;
-const PREFETCH_LIMIT = 4;
-// Mobile networks drop sockets silently; without a cap, a hung request stalls
-// Promise.all in search forever and the app loops loading indefinitely.
-const API_TIMEOUT_MS = 12000;
+const PREFETCH_LIMIT = 2;
+// Cap mobile socket stalls tightly so search/resolve never hang 12s on a drop.
+const API_TIMEOUT_MS = 5000;
+const SEARCH_TIMEOUT_MS = 2800;
+const HEAD_TIMEOUT_MS = 600;
+const PREFETCH_HEAD_TIMEOUT_MS = 2500;
 const mediaCache = {};
 const mediaInflight = {};
 let lastTrackList = [];
@@ -105,11 +106,11 @@ function buildContext(c) {
   return { client: client };
 }
 
-async function innertube(client, endpoint, payload) {
+async function innertube(client, endpoint, payload, timeoutMs) {
   // Every API call is capped: a hung socket (common on mobile networks) would
   // otherwise stall Promise.all in search forever and the app loops loading.
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, API_TIMEOUT_MS);
+  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || API_TIMEOUT_MS);
   let res;
   try {
     res = await fetch(client.host + '/youtubei/v1/' + endpoint + '?prettyPrint=false&key=' + KEY, {
@@ -377,8 +378,11 @@ function contextTrackIds(context) {
   add(source.nextTrackId);
   add(source.nextTrackIds);
   add(source.nextTracks);
+  add(source.upcomingTracks);
+  add(source.upNext);
   add(source.queueTracks);
   add(source.queue);
+  add(source.tracks);
   return ids;
 }
 
@@ -394,12 +398,19 @@ function cachedMedia(key) {
   return null;
 }
 
-function resolveCachedMedia(trackId, quality, forDownload) {
+function resolveCachedMedia(trackId, quality, forDownload, isPrefetch) {
   const key = cacheKey(trackId, quality, forDownload);
   const cached = cachedMedia(key);
   if (cached) return Promise.resolve(cached);
+  // Reuse already-resolved progressive itag 18 from playback cache for instant downloads.
+  if (forDownload) {
+    const pb = cachedMedia(cacheKey(trackId, quality, false));
+    if (pb && !pb.isHls && (pb.rawMimeType || '').indexOf('video/mp4') === 0) {
+      return Promise.resolve(pb);
+    }
+  }
   if (mediaInflight[key]) return mediaInflight[key];
-  mediaInflight[key] = resolveMediaUncached(trackId, quality, forDownload)
+  mediaInflight[key] = resolveMediaUncached(trackId, quality, forDownload, !!isPrefetch)
     .then(function (media) {
       mediaCache[key] = {
         media: media,
@@ -411,14 +422,22 @@ function resolveCachedMedia(trackId, quality, forDownload) {
   return mediaInflight[key];
 }
 
+// Prefetch sequentially so next[0] finishes cleanly without competing with
+// next[1] or the active stream for initial socket bandwidth.
 function prefetchTracks(tracks, quality) {
   const items = (tracks || []).slice(0, PREFETCH_LIMIT);
-  for (let i = 0; i < items.length; i++) {
-    if (!items[i]?.id) continue;
-    resolveCachedMedia(items[i].id, quality || QUALITY.HIGH, false).catch(function (error) {
-      console.log(LOG, 'Prefetch failed for', items[i].id, error.message);
-    });
-  }
+  const q = quality || QUALITY.HIGH;
+  (async function () {
+    for (let i = 0; i < items.length; i++) {
+      const id = items[i] && items[i].id;
+      if (!id) continue;
+      try {
+        await resolveCachedMedia(id, q, false, true);
+      } catch (error) {
+        console.log(LOG, 'Prefetch failed for', id, error.message);
+      }
+    }
+  })();
 }
 
 // Combine the queue 8SPINE reports with the search/list the track came from.
@@ -452,11 +471,10 @@ async function searchTracks(query, limit) {
 
   const requests = [];
   for (let qi = 0; qi < queries.length; qi++) {
-    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi] }).catch(function () { return null; }));
-    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi], params: VIDEOS_FILTER }).catch(function () { return null; }));
-    requests.push(innertube(YOUTUBE_WEB_CLIENT, 'search', { query: queries[qi] }).catch(function () { return null; }));
+    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi] }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
+    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi], params: VIDEOS_FILTER }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
+    requests.push(innertube(YOUTUBE_WEB_CLIENT, 'search', { query: queries[qi] }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
   }
-  requests.push(innertube(SEARCH_CLIENT, 'search', { query: raw }).catch(function () { return null; }));
 
   const responses = await Promise.all(requests);
   const lists = [];
@@ -464,13 +482,12 @@ async function searchTracks(query, limit) {
     if (responses[i]) lists.push(mapSearchRows(responses[i], max));
   }
   const tracks = rankTrackLists(lists, raw, max);
-  // Keep the result list for queue-aware prefetch. Do not resolve speculative
-  // media while search is returning; that adds contention to first playback.
+  // Prewarm top 2 results after search completes so first tap is near-instant;
+  // mediaInflight deduplicates if the user taps track #1 immediately.
   lastTrackList = tracks;
+  if (tracks.length) prefetchTracks(tracks, QUALITY.HIGH);
   return { tracks: tracks, total: tracks.length };
 }
-
-const HEAD_TIMEOUT_MS = 2500;
 
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
@@ -482,14 +499,34 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
-async function fetchContentLength(url) {
+async function fetchContentLength(url, timeoutMs) {
   try {
-    const head = await fetchWithTimeout(url, { method: 'HEAD' }, HEAD_TIMEOUT_MS);
+    const head = await fetchWithTimeout(url, { method: 'HEAD' }, timeoutMs || HEAD_TIMEOUT_MS);
     const len = parseInt(head.headers.get('content-length') || '', 10);
     return len > 0 ? len : undefined;
   } catch (e) {
     return undefined;
   }
+}
+
+// Wait briefly for contentLength on cold taps without blocking playback on slow edges;
+// if HEAD finishes after the foreground cap, backfill media.contentLength for cache hits.
+async function populateContentLength(media, url, isPrefetch) {
+  if (media.contentLength) return;
+  if (isPrefetch) {
+    media.contentLength = await fetchContentLength(url, PREFETCH_HEAD_TIMEOUT_MS);
+    return;
+  }
+  let settled = false;
+  const bg = fetchContentLength(url, PREFETCH_HEAD_TIMEOUT_MS).then(function (len) {
+    if (len && !media.contentLength) media.contentLength = len;
+    return len;
+  });
+  await Promise.race([
+    bg.then(function () { settled = true; }),
+    new Promise(function (resolve) { setTimeout(resolve, HEAD_TIMEOUT_MS); }),
+  ]);
+  if (!settled) bg.catch(function () { /* non-fatal */ });
 }
 
 // Extract the audio-only media playlist (itag 234 AAC-LC or itag 233 HE-AAC)
@@ -538,7 +575,7 @@ function formatDurationMs(data, formats) {
 // --------------------------------------------------------------- resolve
 // Returns { url, mimeType, bitrate, contentLength, durationMs } for the chosen
 // format. `forDownload` skips HLS and returns a single progressive file.
-async function resolveMediaUncached(trackId, quality, forDownload) {
+async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
   if (!trackId) throw new Error(LOG + ' Missing trackId');
   let lastErr = null;
   let audioFallback = null;
@@ -625,20 +662,19 @@ async function resolveMediaUncached(trackId, quality, forDownload) {
       }
       const pickedUrl = directFormatUrl(pick);
       if (pick && pickedUrl) {
+        const rawMime = pick.mimeType || (forDownload ? 'video/mp4' : 'audio/mp4');
         const media = {
           url: pickedUrl,
-          mimeType: forDownload ? (pick.mimeType || 'video/mp4') : ((pick.mimeType || '').indexOf('video/') === 0 ? 'audio/mp4' : (pick.mimeType || 'audio/mp4')),
+          rawMimeType: rawMime,
+          mimeType: forDownload ? rawMime : (rawMime.indexOf('video/') === 0 ? 'audio/mp4' : rawMime),
           isHls: false,
           bitrate: pick.bitrate || 0,
           contentLength: pick.contentLength ? parseInt(pick.contentLength, 10) : undefined,
           durationMs: pick.approxDurationMs ? parseInt(pick.approxDurationMs, 10) : formatDurationMs(data, []),
           expiresAt: expireFromUrl(pickedUrl) || undefined,
         };
-        // YouTube omits contentLength for itag 18; Android's extractor commonly
-        // needs it to set up buffering (iOS AVPlayer tolerates unknown length).
-        // A capped HEAD fills it in cheaply without risking a stall.
         if (!media.contentLength && !forDownload) {
-          media.contentLength = await fetchContentLength(pickedUrl);
+          await populateContentLength(media, pickedUrl, isPrefetch);
         }
         return media;
       }
@@ -647,7 +683,7 @@ async function resolveMediaUncached(trackId, quality, forDownload) {
   }
   if (audioFallback) {
     if (!audioFallback.contentLength && !forDownload) {
-      audioFallback.contentLength = await fetchContentLength(audioFallback.url);
+      await populateContentLength(audioFallback, audioFallback.url, isPrefetch);
     }
     return audioFallback;
   }
@@ -691,16 +727,14 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
 
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
   const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
-  // Downloads use progressive itag 18 (ratebypass, full-speed, standard mp42)
-  // — different from streaming's audio-only m4a, so this is a separate resolve.
-  // A track that was already downloaded/prefetched-for-download hits the cache.
   const m = await resolveCachedMedia(trackId, quality, true);
-  const isAudio = (m.mimeType || '').indexOf('audio/') === 0;
-  const isMp4Audio = (m.mimeType || '').indexOf('audio/mp4') === 0;
+  const dlMime = m.rawMimeType || m.mimeType;
+  const isAudio = (dlMime || '').indexOf('audio/') === 0;
+  const isMp4Audio = (dlMime || '').indexOf('audio/mp4') === 0;
   return {
     downloadUrl: m.url,
     streamUrl: m.url,
-    mimeType: m.mimeType,
+    mimeType: dlMime,
     fileName: String(trackId) + (isMp4Audio ? '.m4a' : isAudio ? '.webm' : '.mp4'),
     track: { id: String(trackId), audioQuality: quality, bitrate: m.bitrate },
   };
@@ -773,6 +807,7 @@ async function getAlbum(albumId) {
   // Playing a track prefetches from this album list onward (up to
   // PREFETCH_LIMIT), so sequential album playback stays seamless.
   lastTrackList = tracks;
+  if (tracks.length) prefetchTracks(tracks, QUALITY.HIGH);
   return {
     album: {
       id: String(albumId),
@@ -790,9 +825,9 @@ return {
   id: 'ytm-instant',
   name: 'YouTube Music — Instant',
   author: 'nvmind',
-  version: '1.6.1',
+  version: '1.6.2',
   labels: ['YT Music', 'Instant', 'Audio', 'Download'],
-  description: 'Low-latency YouTube Music. Ranked search that handles names & emoji titles, lean single-call resolve to a player-ready progressive stream — instant playback that actually plays, reliable full-speed downloads, 4-ahead prefetch for seamless queues, no third-party resolvers.',
+  description: 'Low-latency YouTube Music. Ranked search that handles names & emoji titles, lean single-call resolve to a player-ready progressive stream — instant playback that actually plays, reliable full-speed downloads, 2-ahead prefetch for seamless queues, no third-party resolvers.',
 
   // Provider identity, matching how 8SPINE presents providers like
   // Apple Music / YouTube Music in the source picker.
