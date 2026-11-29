@@ -470,78 +470,12 @@ async function searchTracks(query, limit) {
   return { tracks: tracks, total: tracks.length };
 }
 
-const HEAD_TIMEOUT_MS = 2500;
-
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || API_TIMEOUT_MS);
-  try {
-    return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchContentLength(url) {
-  try {
-    const head = await fetchWithTimeout(url, { method: 'HEAD' }, HEAD_TIMEOUT_MS);
-    const len = parseInt(head.headers.get('content-length') || '', 10);
-    return len > 0 ? len : undefined;
-  } catch (e) {
-    return undefined;
-  }
-}
-
-// Extract the audio-only media playlist (itag 234 AAC-LC or itag 233 HE-AAC)
-// from an IOS master HLS manifest so players don't pull video segments.
-async function resolveAudioHlsUrl(masterUrl, quality) {
-  try {
-    const res = await fetchWithTimeout(masterUrl, {}, API_TIMEOUT_MS);
-    if (!res.ok) return masterUrl;
-    const text = await res.text();
-    const audioTracks = [];
-    const lines = text.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.indexOf('#EXT-X-MEDIA:') !== 0 || line.indexOf('TYPE=AUDIO') < 0) continue;
-      const uriMatch = /URI="([^"]+)"/.exec(line);
-      if (!uriMatch || !uriMatch[1]) continue;
-      const groupMatch = /GROUP-ID="([^"]+)"/.exec(line);
-      audioTracks.push({
-        groupId: groupMatch ? groupMatch[1] : '',
-        uri: uriMatch[1],
-      });
-    }
-    if (!audioTracks.length) return masterUrl;
-    const isLow = String(quality).toUpperCase() === QUALITY.LOW;
-    const preferredGroup = isLow ? '233' : '234';
-    for (let i = 0; i < audioTracks.length; i++) {
-      if (audioTracks[i].groupId === preferredGroup) return audioTracks[i].uri;
-    }
-    return isLow ? audioTracks[0].uri : audioTracks[audioTracks.length - 1].uri;
-  } catch (e) {
-    return masterUrl;
-  }
-}
-
-function formatDurationMs(data, formats) {
-  for (let i = 0; i < formats.length; i++) {
-    if (formats[i] && formats[i].approxDurationMs) {
-      const ms = parseInt(formats[i].approxDurationMs, 10);
-      if (ms > 0) return ms;
-    }
-  }
-  const sec = parseInt((data && data.videoDetails && data.videoDetails.lengthSeconds) || '', 10);
-  return sec > 0 ? sec * 1000 : undefined;
-}
-
 // --------------------------------------------------------------- resolve
 // Returns { url, mimeType, bitrate, contentLength, durationMs } for the chosen
-// format. `forDownload` skips HLS and returns a single progressive file.
+// format. `forDownload` skips the HLS fallback — a download must be a file.
 async function resolveMediaUncached(trackId, quality, forDownload) {
   if (!trackId) throw new Error(LOG + ' Missing trackId');
   let lastErr = null;
-  let audioFallback = null;
 
   for (let ci = 0; ci < PLAYER_CLIENTS.length; ci++) {
     try {
@@ -565,6 +499,7 @@ async function resolveMediaUncached(trackId, quality, forDownload) {
       const audioMp4 = audio.filter(function (f) { return (f.mimeType || '').indexOf('audio/mp4') === 0; });
 
       let pick = null;
+      let useHls = false;
       if (forDownload) {
         // Downloads must be a complete, standard file: progressive itag 18 is
         // ratebypass'd (full-speed) and a normal mp42 the player accepts. The
@@ -578,78 +513,63 @@ async function resolveMediaUncached(trackId, quality, forDownload) {
           if (preferredAudio.length) pick = String(quality).toUpperCase() === QUALITY.LOW ? preferredAudio[0] : preferredAudio[preferredAudio.length - 1];
         }
       } else {
-        // STREAMING: Prefer audio-only HLS when available, otherwise use
-        // progressive itag 18 (mp42, non-fragmented, ratebypassed).
-        // Avoid DASH fragmented audio (itag 140/139) as primary stream because
-        // YouTube writes full track duration into both moov (mvhd/mdhd) and
-        // moof fragments without mehd, causing progressive fMP4 players to
-        // double playback duration (2x length with silent second half).
-        // Expose streaming itag 18 as 'audio/mp4' so Android doesn't reject
-        // video/* mime types while AVPlayer/ExoPlayer extract the AAC track.
-        if (sd.hlsManifestUrl) {
-          const hlsUrl = await resolveAudioHlsUrl(sd.hlsManifestUrl, quality);
-          const isLow = String(quality).toUpperCase() === QUALITY.LOW;
-          const refAudio = audioMp4.length ? (isLow ? audioMp4[0] : audioMp4[audioMp4.length - 1]) : null;
-          return {
-            url: hlsUrl,
-            mimeType: 'application/vnd.apple.mpegurl',
-            isHls: true,
-            bitrate: (refAudio && refAudio.bitrate) || (isLow ? 48000 : 128000),
-            contentLength: undefined,
-            durationMs: formatDurationMs(data, [refAudio].concat(progressive)),
-            expiresAt: expireFromUrl(hlsUrl) || expireFromUrl(sd.hlsManifestUrl) || undefined,
-          };
-        }
-        if (progressive.length) {
+        // STREAMING: 8SPINE's spec requires a "direct, playable AUDIO URL
+        // (MP3, FLAC, M4A)". Returning video/mp4 (itag 18) worked on iOS
+        // (AVPlayer extracts audio from video containers) but Android's audio
+        // player rejects video/* mime types — length shows but no playback.
+        // So prefer audio-only m4a (itag 140): correct audio/mp4 mime, moov at
+        // front for instant init, range-able. It's server-throttled (~2x
+        // realtime for 128kbps AAC) but the 4-ahead prefetch covers that.
+        // Fall back to progressive video only if no audio format exists.
+        if (audioMp4.length) {
+          pick = String(quality).toUpperCase() === QUALITY.LOW ? audioMp4[0] : audioMp4[audioMp4.length - 1];
+        } else if (audio.length) {
+          pick = String(quality).toUpperCase() === QUALITY.LOW ? audio[0] : audio[audio.length - 1];
+        } else if (progressive.length) {
           pick = progressive[0];
         } else if (progressiveFallback.length) {
           pick = progressiveFallback[0];
-        } else if (!audioFallback) {
-          const preferredAudio = audioMp4.length ? audioMp4 : audio;
-          if (preferredAudio.length) {
-            const candidate = String(quality).toUpperCase() === QUALITY.LOW ? preferredAudio[0] : preferredAudio[preferredAudio.length - 1];
-            const candidateUrl = directFormatUrl(candidate);
-            if (candidateUrl) {
-              audioFallback = {
-                url: candidateUrl,
-                mimeType: candidate.mimeType || 'audio/mp4',
-                isHls: false,
-                bitrate: candidate.bitrate || 0,
-                contentLength: candidate.contentLength ? parseInt(candidate.contentLength, 10) : undefined,
-                durationMs: candidate.approxDurationMs ? parseInt(candidate.approxDurationMs, 10) : formatDurationMs(data, []),
-                expiresAt: expireFromUrl(candidateUrl) || undefined,
-              };
-            }
-          }
+        } else if (sd.hlsManifestUrl) {
+          useHls = true;
         }
+      }
+      if (useHls && sd.hlsManifestUrl) {
+        return {
+          url: sd.hlsManifestUrl,
+          mimeType: 'application/vnd.apple.mpegurl',
+          isHls: true,
+          bitrate: 0,
+          contentLength: undefined,
+          durationMs: undefined,
+          expiresAt: expireFromUrl(sd.hlsManifestUrl) || undefined,
+        };
       }
       const pickedUrl = directFormatUrl(pick);
       if (pick && pickedUrl) {
         const media = {
           url: pickedUrl,
-          mimeType: forDownload ? (pick.mimeType || 'video/mp4') : ((pick.mimeType || '').indexOf('video/') === 0 ? 'audio/mp4' : (pick.mimeType || 'audio/mp4')),
+          mimeType: pick.mimeType || (forDownload ? 'video/mp4' : 'audio/mp4'),
           isHls: false,
           bitrate: pick.bitrate || 0,
           contentLength: pick.contentLength ? parseInt(pick.contentLength, 10) : undefined,
-          durationMs: pick.approxDurationMs ? parseInt(pick.approxDurationMs, 10) : formatDurationMs(data, []),
+          durationMs: pick.approxDurationMs ? parseInt(pick.approxDurationMs, 10) : undefined,
           expiresAt: expireFromUrl(pickedUrl) || undefined,
         };
         // YouTube omits contentLength for itag 18; Android's extractor commonly
         // needs it to set up buffering (iOS AVPlayer tolerates unknown length).
-        // A capped HEAD fills it in cheaply without risking a stall.
+        // A HEAD fills it in cheaply when missing — avoids the "loops loading"
+        // state on Android.
         if (!media.contentLength && !forDownload) {
-          media.contentLength = await fetchContentLength(pickedUrl);
+          try {
+            const head = await fetch(pickedUrl, { method: 'HEAD' });
+            const len = parseInt(head.headers.get('content-length') || '', 10);
+            if (len > 0) media.contentLength = len;
+          } catch (e) { /* non-fatal: player can still stream without it */ }
         }
         return media;
       }
       lastErr = new Error(LOG + ' ' + PLAYER_CLIENTS[ci].name + ': no usable format');
     } catch (e) { lastErr = e; }
-  }
-  if (audioFallback) {
-    if (!audioFallback.contentLength && !forDownload) {
-      audioFallback.contentLength = await fetchContentLength(audioFallback.url);
-    }
-    return audioFallback;
   }
   throw (lastErr || new Error(LOG + ' Could not resolve stream'));
 }
@@ -680,7 +600,7 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
   const m = await resolveCachedMedia(trackId, quality, false);
   prefetchFollowing(trackId, quality, context);
   return {
-    streamUrl: m.isHls ? m.url : playerSafeUrl(m.url),
+    streamUrl: playerSafeUrl(m.url),
     streamType: m.isHls ? 'hls' : 'direct',
     mimeType: m.mimeType,          // top-level so the player configures decode
     contentLength: m.contentLength,
@@ -790,7 +710,7 @@ return {
   id: 'ytm-instant',
   name: 'YouTube Music — Instant',
   author: 'nvmind',
-  version: '5.4',
+  version: '1.6.0',
   labels: ['YT Music', 'Instant', 'Audio', 'Download'],
   description: 'Low-latency YouTube Music. Ranked search that handles names & emoji titles, lean single-call resolve to a player-ready progressive stream — instant playback that actually plays, reliable full-speed downloads, 4-ahead prefetch for seamless queues, no third-party resolvers.',
 
