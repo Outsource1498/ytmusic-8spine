@@ -311,11 +311,32 @@ function matchTokens(value) {
   return normalized ? normalized.split(' ') : [];
 }
 
+// Extract non-ASCII emojis and music symbols (e.g. 🌈, 💖, ♡, ∞, ⦵) without
+// relying on Extended_Pictographic regex escapes that older JS engines lack.
+function symbolTokens(value) {
+  const stripped = String(value || '')
+    .normalize('NFKC')
+    .replace(/[\x00-\x7F\u0300-\u036f\u200D\uFE0E\uFE0F]/g, ' ')
+    .replace(/[\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  if (!stripped) return [];
+  const chars = Array.from(stripped.replace(/\s+/g, ''));
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < chars.length; i++) {
+    if (!seen[chars[i]]) {
+      seen[chars[i]] = true;
+      out.push(chars[i]);
+    }
+  }
+  return out;
+}
+
 const NON_ORIGINAL_RE = /\b(karaoke|cover|tribute|instrumental|nightcore|sped up|slowed)\b/;
 
 // Higher is better. rankSum is the fused position across the query variants
 // (YouTube's own relevance order), the rest are content signals.
-function scoreTrack(track, queryTokens, queryNorm, rankSum) {
+function scoreTrack(track, queryTokens, queryNorm, querySymbols, rankSum) {
   let score = rankSum * 2;
   if (track.mediaType === 'song') score += 4;
   else if (track.mediaType === 'episode' || track.mediaType === 'podcast') score -= 5;
@@ -331,6 +352,19 @@ function scoreTrack(track, queryTokens, queryNorm, rankSum) {
     if (/\bofficial\b/.test(normalizeForMatch(track.title))) score += 1;
     if (NON_ORIGINAL_RE.test(haystack) && !NON_ORIGINAL_RE.test(queryNorm)) score -= 2;
   }
+  if (querySymbols && querySymbols.length) {
+    const titleSyms = symbolTokens(track.title);
+    const allSyms = symbolTokens(track.title + ' ' + track.artist);
+    let titleHits = 0;
+    let allHits = 0;
+    for (let i = 0; i < querySymbols.length; i++) {
+      if (titleSyms.indexOf(querySymbols[i]) >= 0) titleHits++;
+      if (allSyms.indexOf(querySymbols[i]) >= 0) allHits++;
+    }
+    if (titleHits > 0) score += (titleHits / querySymbols.length) * 5;
+    else if (allHits > 0) score += (allHits / querySymbols.length) * 2.5;
+    else if (queryTokens.length <= 3) score -= 2.5;
+  }
   if (!track.duration) score -= 0.5;
   // 10+ minute results for a short query are almost always loops, mixes or
   // compilations — terrible playback candidates for a song search.
@@ -341,6 +375,7 @@ function scoreTrack(track, queryTokens, queryNorm, rankSum) {
 function rankTrackLists(lists, query, limit) {
   const queryTokens = matchTokens(query);
   const queryNorm = queryTokens.join(' ');
+  const querySymbols = symbolTokens(query);
   const byId = {};
   for (let li = 0; li < lists.length; li++) {
     const list = lists[li] || [];
@@ -353,7 +388,7 @@ function rankTrackLists(lists, query, limit) {
   }
   const ranked = Object.keys(byId).map(function (id) {
     const entry = byId[id];
-    return { track: entry.track, score: scoreTrack(entry.track, queryTokens, queryNorm, entry.rankSum) };
+    return { track: entry.track, score: scoreTrack(entry.track, queryTokens, queryNorm, querySymbols, entry.rankSum) };
   });
   ranked.sort(function (a, b) { return b.score - a.score; });
   return ranked.slice(0, limit).map(function (entry) {
@@ -461,13 +496,20 @@ function prefetchFollowing(trackId, quality, context) {
 async function searchTracks(query, limit) {
   const max = limit || 25;
   const raw = normalizeSearchQuery(query).replace(/\s+/g, ' ').trim();
-  // Emoji-titled tracks ("In the Name of 💖LOVE💖") surface better when the
-  // emoji is kept, but some queries resolve poorly with symbols in them — so
-  // query both the raw string and its letters-only form and let the ranker
-  // fuse the lists.
+  // Keep emojis/symbols in the primary query. When a query combines multiple
+  // words with an emoji (e.g. "coldplay moon music 🌈"), also query first word
+  // + emoji ("coldplay 🌈") so YouTube surfaces the emoji-titled track directly,
+  // and only use a letters-only fallback when at least 2 words remain.
   const queries = [raw];
-  const lettersOnly = matchTokens(raw).join(' ');
-  if (lettersOnly && lettersOnly !== raw.toLowerCase()) queries.push(lettersOnly);
+  const tokens = matchTokens(raw);
+  const symbols = symbolTokens(raw);
+  const lettersOnly = tokens.join(' ');
+  if (symbols.length && tokens.length >= 2 && tokens.length <= 4 && tokens[0].length >= 3) {
+    queries.push(tokens[0] + ' ' + symbols.join(' '));
+  }
+  if (lettersOnly && lettersOnly !== raw.toLowerCase() && (!symbols.length || tokens.length >= 2)) {
+    queries.push(lettersOnly);
+  }
 
   const requests = [];
   for (let qi = 0; qi < queries.length; qi++) {
@@ -825,7 +867,7 @@ return {
   id: 'ytm-instant',
   name: 'YouTube Music — Instant',
   author: 'nvmind',
-  version: '1.6.2',
+  version: '1.6.3',
   labels: ['YT Music', 'Instant', 'Audio', 'Download'],
   description: 'Low-latency YouTube Music. Ranked search that handles names & emoji titles, lean single-call resolve to a player-ready progressive stream — instant playback that actually plays, reliable full-speed downloads, 2-ahead prefetch for seamless queues, no third-party resolvers.',
 
